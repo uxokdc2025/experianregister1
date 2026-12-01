@@ -32,7 +32,7 @@ export default function PasskeyCreatedPage() {
           Passkey created
         </h1>
         <p className="v3-body" style={{ marginTop: 14 }}>
-          Your passkey is saved on this device. Next time, choose your passkey when you sign in — no password needed.
+          Your passkey is saved in your device’s password manager and linked to your Experian account. Next time you sign in, choose your passkey — no password needed.
           You can rename or remove it anytime in your account settings.
         </p>
 
