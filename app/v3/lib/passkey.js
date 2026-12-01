@@ -1,26 +1,27 @@
 /* ──────────────────────────────────────────────────────────────
-   V3 passkeys — the REAL browser/OS prompt (card 2), plus a
-   clearly-labelled simulated "Demo" prompt for devices that can't
-   make passkeys. No backend: nothing is sent anywhere, attestation
+   V3 passkeys — the REAL browser/OS prompt only (Face ID,
+   Touch ID, fingerprint or device PIN). There is no simulated
+   "Demo" fallback: testers were sent there when a test app's
+   in-app browser reported no passkey support, which was
+   confusing. No backend: nothing is sent anywhere, attestation
    and assertions are never verified (design prototype). We keep
    only the credential id, a created date and a label (the tester's phone).
 
    Contract: callers invoke startPasskeyCreation() / startPasskeySignIn()
    SYNCHRONOUSLY inside the click handler — no await before it —
-   so Safari/iOS keep the user gesture. Support is probed on page
-   load with probePasskeySupport(), never inside the handler.
+   so Safari/iOS keep the user gesture. probePasskeySupport() is
+   still used on sign-in page load for conditional (autofill)
+   mediation only; it never gates creation.
 
-   Modes (?pk=…, saved in exp_v3.pkMode):
-     real      (default) real prompt; Demo prompt only if unsupported
-     sim       always the Demo prompt
-     real-only real prompt; unsupported devices → /v3/passkey/unsupported
+   Failures map to plain-language copy in describePasskeyError()
+   and are logged locally (error name, message, step, UA).
    ────────────────────────────────────────────────────────────── */
 
 import {
+  ACCOUNT_HREF,
   PASSKEY_CREATED_HREF,
-  PASSKEY_EXISTS_HREF,
   PASSKEY_NOT_CREATED_HREF,
-  PASSKEY_UNSUPPORTED_HREF,
+  VERIFY_HREF,
   go,
 } from './routes'
 import { PERSONA, formatPhone, logEvent, readState, writeState } from './state'
@@ -41,7 +42,7 @@ export function fromB64url(str) {
 }
 const randomBytes = (n) => crypto.getRandomValues(new Uint8Array(n))
 
-/* ─── support probe (page load) ─── */
+/* ─── support probe (page load; used for autofill, not as a create gate) ─── */
 let support = null // null = not probed yet; else { real, platform, hybrid, conditional }
 
 export function probePasskeySupport() {
@@ -65,46 +66,153 @@ export function probePasskeySupport() {
   })
 }
 
-/* Reads ?pk= once and persists it; default real. */
-export function pkMode() {
-  if (typeof window === 'undefined') return 'real'
-  const fromUrl = new URLSearchParams(window.location.search).get('pk')
-  if (fromUrl === 'real' || fromUrl === 'sim' || fromUrl === 'real-only') {
-    writeState({ pkMode: fromUrl })
-    return fromUrl
+function webAuthnAvailable() {
+  return Boolean(
+    typeof window !== 'undefined' &&
+      window.isSecureContext &&
+      window.PublicKeyCredential &&
+      navigator.credentials &&
+      typeof navigator.credentials.create === 'function' &&
+      typeof navigator.credentials.get === 'function'
+  )
+}
+
+function unavailableResult() {
+  if (typeof window === 'undefined') {
+    return { ok: false, mode: 'real', reason: 'NotSupportedError', message: 'No window' }
   }
-  return readState().pkMode || 'real'
+  if (!window.isSecureContext) {
+    return { ok: false, mode: 'real', reason: 'SecurityError', message: 'Not a secure context' }
+  }
+  if (!window.PublicKeyCredential) {
+    return { ok: false, mode: 'real', reason: 'NotSupportedError', message: 'PublicKeyCredential is not available' }
+  }
+  return { ok: false, mode: 'real', reason: 'NotSupportedError', message: 'WebAuthn is not available' }
 }
 
-/* 'real' | 'sim' | 'unsupported'. Never 'sim' on a device that can do the real thing (unless ?pk=sim). */
-export function promptKind() {
-  const mode = pkMode()
-  if (mode === 'sim') return 'sim'
-  // Not probed yet (click within ms of load): trust the API's presence.
-  const real = support ? support.real : Boolean(typeof window !== 'undefined' && window.PublicKeyCredential && window.isSecureContext)
-  if (real) return 'real'
-  return mode === 'real-only' ? 'unsupported' : 'sim'
+/* A leftover "sim-…" id from the retired Demo flow is not a real credential. */
+export function isRealStoredPasskey(stored = typeof window === 'undefined' ? null : readState().passkey) {
+  return Boolean(stored && stored.id && stored.mode !== 'sim' && !String(stored.id).startsWith('sim-'))
 }
 
-/* ─── simulated "Demo" prompt: a tiny store the SimPrompt component renders ─── */
-let simRequest = null // { kind: 'create' | 'get', resolve }
-const listeners = new Set()
-const emit = () => listeners.forEach((fn) => fn(simRequest))
-export function subscribeSim(fn) {
-  listeners.add(fn)
-  fn(simRequest)
-  return () => listeners.delete(fn)
+/* True when the failure likely means Face ID / Touch ID / a screen lock isn't set up.
+   NotAllowedError is also used for cancel and timeout, so we only hint when the
+   platform-authenticator probe failed or the browser message points at it. */
+export function suggestsMissingScreenLock(result = {}) {
+  if (result.noScreenLock === true) return true
+  if (result.noScreenLock === false) return false
+  const name = result.reason || result.name || ''
+  const msg = String(result.message || '').toLowerCase()
+  if (/screen lock|passcode|user verifying|no authenticator|not available|uvpaa|face id|touch id|fingerprint|no.*pin/.test(msg)) {
+    return true
+  }
+  if ((name === 'NotAllowedError' || name === 'ConstraintError') && support && support.platform === false) {
+    return true
+  }
+  return false
 }
-export function answerSim(ok) {
-  const req = simRequest
-  simRequest = null
-  emit()
-  if (req) req.resolve(ok)
+
+/**
+ * Plain-language copy for a WebAuthn failure.
+ * @param {{ reason?: string, name?: string, message?: string, noScreenLock?: boolean }} result
+ * @param {{ action?: 'create' | 'signin' }} [opts]
+ * @returns {{ title: string, body: string, kind: string }}
+ */
+export function describePasskeyError(result = {}, { action = 'create' } = {}) {
+  const name = result.reason || result.name || 'Error'
+  const create = action !== 'signin'
+  const missingLock = suggestsMissingScreenLock(result)
+
+  if (name === 'InvalidStateError') {
+    return {
+      kind: 'InvalidStateError',
+      title: 'You already have a passkey on this device',
+      body: 'A passkey for this account already exists on this device. You can try again, or continue without a passkey.',
+    }
+  }
+
+  if (name === 'NotSupportedError') {
+    return {
+      kind: 'NotSupportedError',
+      title: 'This browser doesn’t support passkeys',
+      body: 'Open this page in Safari or Chrome to set up or use a passkey. Or continue without a passkey.',
+    }
+  }
+
+  if (name === 'SecurityError') {
+    return {
+      kind: 'SecurityError',
+      title: create ? 'We couldn’t set up your passkey' : 'We couldn’t sign you in with your passkey',
+      body: 'This page isn’t allowed to use a passkey right now. Open the link in Safari or Chrome, then try again. Or continue without a passkey.',
+    }
+  }
+
+  if (name === 'ConstraintError' || missingLock) {
+    return {
+      kind: missingLock ? 'NoScreenLock' : 'ConstraintError',
+      title: create ? 'We couldn’t set up your passkey' : 'We couldn’t sign you in with your passkey',
+      body: 'This device may not have Face ID, Touch ID, or a screen lock set up. Set one up, then try again. Or continue without a passkey.',
+    }
+  }
+
+  if (name === 'NotAllowedError') {
+    return {
+      kind: 'NotAllowedError',
+      title: create ? 'We couldn’t set up your passkey' : 'We couldn’t sign you in with your passkey',
+      body: create
+        ? 'Passkey setup was cancelled or timed out. Try again, or continue without a passkey.'
+        : 'Passkey sign-in was cancelled or timed out. Try again, or continue without a passkey.',
+    }
+  }
+
+  if (name === 'AbortError') {
+    return {
+      kind: 'AbortError',
+      title: create ? 'We couldn’t set up your passkey' : 'We couldn’t sign you in with your passkey',
+      body: create
+        ? 'Passkey setup was cancelled. Try again, or continue without a passkey.'
+        : 'Passkey sign-in was cancelled. Try again, or continue without a passkey.',
+    }
+  }
+
+  return {
+    kind: name || 'Error',
+    title: create ? 'We couldn’t set up your passkey' : 'We couldn’t sign you in with your passkey',
+    body: create
+      ? 'Something went wrong while setting up your passkey. Try again, or continue without a passkey.'
+      : 'Something went wrong while signing in with your passkey. Try again, or continue without a passkey.',
+  }
 }
-function askSim(kind) {
-  return new Promise((resolve) => {
-    simRequest = { kind, resolve }
-    emit()
+
+export function skipPasskeyHref(step) {
+  if (step === 'account') return ACCOUNT_HREF
+  return `${VERIFY_HREF}?flow=signin`
+}
+
+export function skipPasskey(step) {
+  writeState({ offerDeclined: true, lastPasskeyError: null })
+  go(skipPasskeyHref(step))
+}
+
+function deviceUa() {
+  return typeof navigator !== 'undefined' ? navigator.userAgent || '' : ''
+}
+
+function logPasskeyFailure(eventName, result, step) {
+  const name = result.reason || result.name || 'Error'
+  logEvent(eventName, {
+    name,
+    message: result.message || '',
+    step: step || result.step || 'create',
+    ua: deviceUa(),
+  })
+  writeState({
+    lastPasskeyError: {
+      reason: name,
+      message: result.message || '',
+      step: step || result.step || 'create',
+      noScreenLock: suggestsMissingScreenLock(result),
+    },
   })
 }
 
@@ -123,21 +231,21 @@ function passkeyUserName() {
   return formatPhone(readState().phone) || PERSONA.phone
 }
 
+function failureFrom(err) {
+  return { ok: false, mode: 'real', reason: (err && err.name) || 'Error', message: (err && err.message) || '' }
+}
 
 /**
  * Start passkey creation. CALL SYNCHRONOUSLY FROM THE CLICK HANDLER.
- * @returns {Promise<{ ok: boolean, mode: 'real'|'sim', id?: string, reason?: string }>}
+ * Always opens the real platform authenticator prompt (Face ID / Touch ID /
+ * fingerprint). No Demo fallback. If WebAuthn is missing, resolves as a
+ * failure so the caller can show the retry message.
+ * @returns {Promise<{ ok: boolean, mode: 'real', id?: string, reason?: string, message?: string }>}
  */
 export function startPasskeyCreation() {
-  const kind = promptKind()
-  if (kind === 'unsupported') return Promise.resolve({ ok: false, mode: 'real', reason: 'Unsupported' })
-  if (kind === 'sim') {
-    return askSim('create').then((ok) =>
-      ok ? { ok: true, mode: 'sim', id: `sim-${toB64url(randomBytes(12))}` } : { ok: false, mode: 'sim', reason: 'NotAllowedError' }
-    )
-  }
+  if (!webAuthnAvailable()) return Promise.resolve(unavailableResult())
   const stored = readState().passkey
-  const exclude = stored && stored.mode === 'real' && stored.id ? [{ type: 'public-key', id: fromB64url(stored.id) }] : []
+  const exclude = isRealStoredPasskey(stored) ? [{ type: 'public-key', id: fromB64url(stored.id) }] : []
   let call
   try {
     call = navigator.credentials.create({
@@ -149,10 +257,12 @@ export function startPasskeyCreation() {
           { type: 'public-key', alg: -7 },
           { type: 'public-key', alg: -257 },
         ],
-        // No authenticatorAttachment: the browser offers this device first,
-        // plus "use a phone or tablet" (hybrid) where it supports it.
-        authenticatorSelection: { residentKey: 'required', requireResidentKey: true, userVerification: 'required' },
-        hints: ['client-device', 'hybrid'],
+        authenticatorSelection: {
+          authenticatorAttachment: 'platform',
+          residentKey: 'preferred',
+          userVerification: 'required',
+        },
+        hints: ['client-device'],
         excludeCredentials: exclude,
         attestation: 'none',
         timeout: 120000,
@@ -162,25 +272,27 @@ export function startPasskeyCreation() {
     call = Promise.reject(err)
   }
   return call.then(
-    (cred) => (cred ? { ok: true, mode: 'real', id: toB64url(cred.rawId) } : { ok: false, mode: 'real', reason: 'NoCredential' }),
-    (err) => ({ ok: false, mode: 'real', reason: (err && err.name) || 'Error' })
+    (cred) => (cred ? { ok: true, mode: 'real', id: toB64url(cred.rawId) } : { ok: false, mode: 'real', reason: 'NoCredential', message: '' }),
+    (err) => failureFrom(err)
   )
 }
 
-/* Save + route after creation. NotAllowedError on /not-created just stays there (onStay). */
-export function finishCreation(result, { onStay } = {}) {
+/* Save + route after creation. A repeat failure on /not-created stays there (onStay). */
+export function finishCreation(result, { onStay, step = 'create' } = {}) {
   if (result.ok) {
     const now = new Date().toISOString()
     // creating it needed the user's face / fingerprint / PIN, so it counts as used today;
     // smsPending makes the account page show the X1 SMS notice once
-    writeState({ passkey: { id: result.id, name: passkeyUserName(), createdAt: now, lastUsed: now, mode: result.mode }, smsPending: now })
+    writeState({
+      passkey: { id: result.id, name: passkeyUserName(), createdAt: now, lastUsed: now, mode: result.mode },
+      smsPending: now,
+      lastPasskeyError: null,
+    })
     logEvent('passkey_created', result.mode)
     go(PASSKEY_CREATED_HREF)
     return
   }
-  logEvent('passkey_not_created', result.reason)
-  if (result.reason === 'InvalidStateError') return go(PASSKEY_EXISTS_HREF)
-  if (result.reason === 'Unsupported') return go(PASSKEY_UNSUPPORTED_HREF)
+  logPasskeyFailure('passkey_not_created', result, step)
   if (onStay) return onStay(result)
   go(PASSKEY_NOT_CREATED_HREF)
 }
@@ -197,7 +309,7 @@ export function abortConditional() {
 
 /* Autofill (conditional mediation) — started on page load when supported. */
 export function startConditionalSignIn() {
-  if (!support || !support.conditional || pkMode() === 'sim') return null
+  if (!support || !support.conditional || !webAuthnAvailable()) return null
   abortConditional()
   conditional = new AbortController()
   return navigator.credentials
@@ -214,15 +326,14 @@ export function startConditionalSignIn() {
 
 /**
  * Modal "Sign in with a passkey". CALL SYNCHRONOUSLY FROM THE CLICK HANDLER.
- * @returns {Promise<{ ok: boolean, mode: string, id?: string, reason?: string }>}
+ * Always uses the real OS prompt. No Demo fallback.
+ * @returns {Promise<{ ok: boolean, mode: string, id?: string, reason?: string, message?: string }>}
  */
 export function startPasskeySignIn() {
   abortConditional()
   const stored = readState().passkey
-  if (!stored) return Promise.resolve({ ok: false, mode: 'none', reason: 'NoPasskey' })
-  if (stored.mode === 'sim' || promptKind() !== 'real') {
-    return askSim('get').then((ok) => (ok ? { ok: true, mode: 'sim', id: stored.id } : { ok: false, mode: 'sim', reason: 'NotAllowedError' }))
-  }
+  if (!isRealStoredPasskey(stored)) return Promise.resolve({ ok: false, mode: 'none', reason: 'NoPasskey', message: '' })
+  if (!webAuthnAvailable()) return Promise.resolve(unavailableResult())
   let call
   try {
     call = navigator.credentials.get({
@@ -231,6 +342,7 @@ export function startPasskeySignIn() {
         rpId: window.location.hostname,
         allowCredentials: [{ type: 'public-key', id: fromB64url(stored.id) }],
         userVerification: 'required',
+        hints: ['client-device'],
         timeout: 120000,
       },
     })
@@ -238,15 +350,23 @@ export function startPasskeySignIn() {
     call = Promise.reject(err)
   }
   return call.then(
-    (cred) => (cred ? { ok: true, mode: 'real', id: toB64url(cred.rawId) } : { ok: false, mode: 'real', reason: 'NoCredential' }),
-    (err) => ({ ok: false, mode: 'real', reason: (err && err.name) || 'Error' })
+    (cred) => (cred ? { ok: true, mode: 'real', id: toB64url(cred.rawId) } : { ok: false, mode: 'real', reason: 'NoCredential', message: '' }),
+    (err) => failureFrom(err)
   )
+}
+
+/* Log a sign-in failure as a finding and return the same result. */
+export function recordPasskeySignInFailure(result, step = 'signin') {
+  if (!result || result.ok || result.reason === 'NoPasskey') return result
+  logPasskeyFailure('passkey_sign_in_failed', result, step)
+  return result
 }
 
 export function recordPasskeySignIn(result) {
   const s = readState()
   const now = new Date().toISOString()
-  if (s.passkey) writeState({ passkey: { ...s.passkey, lastUsed: now }, signedIn: true })
+  writeState({ lastPasskeyError: null })
+  if (isRealStoredPasskey(s.passkey)) writeState({ passkey: { ...s.passkey, lastUsed: now }, signedIn: true })
   // After a restart (state wiped) the passkey still lives on the device; autofill
   // can sign in with it, so re-list it (creation date unknown in this browser).
   else writeState({ passkey: { id: result.id, name: passkeyUserName(), createdAt: null, lastUsed: now, mode: result.mode }, signedIn: true })

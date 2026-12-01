@@ -143,7 +143,7 @@ export default function AccountPage() {
     const creation = startPasskeyCreation()
     setBusy(true)
     logEvent('passkey_creation_started', 'account')
-    creation.then((result) => finishCreation(result))
+    creation.then((result) => finishCreation(result, { step: 'account' }))
   }
 
   const saveName = () => {

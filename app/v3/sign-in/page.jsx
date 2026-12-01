@@ -23,12 +23,15 @@ import { useState, useEffect, useRef } from 'react'
 import { ExperianHeader, ExperianFooter } from '../_components/Chrome'
 import { Field } from '../_components/Form'
 import { AppQrPhone } from '../_components/Art'
-import { SimPrompt } from '../_components/SimPrompt'
 import { ACCOUNT_HREF, CREATE_PASSKEY_HREF, go } from '../lib/routes'
 import {
   abortConditional,
+  describePasskeyError,
+  isRealStoredPasskey,
   probePasskeySupport,
   recordPasskeySignIn,
+  recordPasskeySignInFailure,
+  skipPasskey,
   startConditionalSignIn,
   startPasskeySignIn,
 } from '../lib/passkey'
@@ -57,11 +60,13 @@ export default function SignInPage() {
   const [hasPasskey, setHasPasskey] = useState(false)
   // passkey sign-in CTA: idle → waiting (OS prompt open) → loading (spinner) → done (check)
   const [pkState, setPkState] = useState('idle')
+  const [pkError, setPkError] = useState(null)
   const timers = useRef([])
 
   /* Passkey accepted: spinner in the CTA (~1.2s), check (~0.8s), then the account page. */
   const succeed = (result) => {
     recordPasskeySignIn(result)
+    setPkError(null)
     setPkState('loading')
     timers.current.push(
       setTimeout(() => setPkState('done'), 1200),
@@ -71,8 +76,18 @@ export default function SignInPage() {
 
   useEffect(() => {
     const s = readState()
-    const stored = Boolean(s.passkey)
+    const stored = isRealStoredPasskey(s.passkey)
     setHasPasskey(stored)
+    const params = new URLSearchParams(window.location.search)
+    const preview = params.get('err')
+    if (preview) {
+      const lockParam = params.get('lock')
+      setPkError({
+        reason: preview === 'NoScreenLock' ? 'NotAllowedError' : preview,
+        message: params.get('msg') || '',
+        noScreenLock: preview === 'NoScreenLock' || lockParam === '0',
+      })
+    }
     let alive = true
 
     if (stored) {
@@ -90,8 +105,11 @@ export default function SignInPage() {
           if (!alive) return
           if (r.ok) succeed(r)
           else {
-            logEvent('passkey_sign_in_auto_cancelled', r.reason)
+            recordPasskeySignInFailure(r, 'signin-auto')
             setPkState('idle')
+            /* Safari often needs a gesture: keep cancel/timeout quiet on the auto prompt. */
+            const hard = r.reason && r.reason !== 'NotAllowedError' && r.reason !== 'AbortError' && r.reason !== 'NoPasskey'
+            if (hard) setPkError(r)
           }
         })
       }, 400))
@@ -119,8 +137,8 @@ export default function SignInPage() {
     attempt.then((r) => {
       if (r.ok) succeed(r)
       else {
-        // cancel / NotAllowed: stay here, no error — the phone path is still there
-        logEvent('passkey_sign_in_cancelled', r.reason)
+        recordPasskeySignInFailure(r, 'signin')
+        setPkError(r)
         setPkState('idle')
       }
     })
@@ -153,6 +171,7 @@ export default function SignInPage() {
   }
 
   const autofillBusy = !hasPasskey && (pkState === 'loading' || pkState === 'done')
+  const signinErrorCopy = pkError ? describePasskeyError(pkError, { action: 'signin' }) : null
 
   const googleNote = (
     <div style={{ marginTop: 18 }}>
@@ -242,6 +261,30 @@ export default function SignInPage() {
                   </button>
                 )}
 
+                {pkError ? (
+                  <div className="v3-pk-error" role="alert" style={{ marginTop: 16 }}>
+                    <p className="v3-body" style={{ margin: 0, fontWeight: 700, color: '#1E1E35' }}>
+                      {signinErrorCopy.title}
+                    </p>
+                    <p className="v3-body" style={{ margin: '6px 0 0' }}>
+                      {signinErrorCopy.body}
+                    </p>
+                    <button
+                      type="button"
+                      className="v3-btn v3-btn-primary"
+                      style={{ marginTop: 14 }}
+                      onClick={onPasskeySignIn}
+                    >
+                      Try again
+                    </button>
+                    <div style={{ marginTop: 10 }}>
+                      <button type="button" className="v3-linkbtn" onClick={() => skipPasskey('signin')}>
+                        Continue without a passkey
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
                 <button type="button" className="v3-google" onClick={inert('google')}>
                   <span className="v3-google-g"><GoogleG /></span>
                   <span className="v3-google-txt">Sign in with Google</span>
@@ -279,7 +322,6 @@ export default function SignInPage() {
       </main>
 
       <ExperianFooter />
-      <SimPrompt />
     </div>
   )
 }
